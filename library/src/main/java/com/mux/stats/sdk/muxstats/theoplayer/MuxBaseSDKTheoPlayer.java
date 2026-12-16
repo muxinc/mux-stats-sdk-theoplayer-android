@@ -308,7 +308,12 @@ public class MuxBaseSDKTheoPlayer extends EventBus implements IPlayerListener {
         );
         player.getAds().addEventListener(GoogleImaAdEventType.CONTENT_RESUME_REQUESTED,
                 event -> {
-                    handleAdBreakEnded(isImaPreroll(event));
+                    AdPodInfo podInfo = getImaAdPodInfo(event);
+                    // No ad info on the event means no ad was playing, so there's no break to end
+                    if (podInfo != null) {
+                        // A time offset of 0 is a preroll; anything else is a mid- or post-roll
+                        handleAdBreakEnded(podInfo.getTimeOffset() == 0);
+                    }
                 });
         player.getAds().addEventListener(GoogleImaAdEventType.STARTED, event -> {
             // Play listener is called before AD_BREAK_END event, this is a problem
@@ -343,7 +348,7 @@ public class MuxBaseSDKTheoPlayer extends EventBus implements IPlayerListener {
 
     private void handleAdBreakStarted(String adId, String adCreativeId) {
         Player currentPlayer = getCurrentPlayer();
-        if (currentPlayer == null) {
+        if (currentPlayer == null || inAdBreak) {
             return;
         }
 
@@ -360,6 +365,7 @@ public class MuxBaseSDKTheoPlayer extends EventBus implements IPlayerListener {
             dispatch(new PauseEvent(null));
         }
         // Record that we're in an ad break so we can supress standard play/playing/pause events
+        inAdBreak = true;
         AdBreakStartEvent adBreakEvent = new AdBreakStartEvent(null);
         // For everything but preroll ads, we need to simulate a pause event
         ViewData viewData = new ViewData();
@@ -373,18 +379,13 @@ public class MuxBaseSDKTheoPlayer extends EventBus implements IPlayerListener {
     }
 
     /**
-     * Determines whether the ad break for an IMA event is a preroll, using the IMA AdPodInfo's
-     * time offset. A time offset of 0 is a preroll; anything else is a mid- or post-roll.
-     * Falls back to checking the play position if the event has no ad info attached.
+     * Gets the IMA AdPodInfo for the ad attached to an IMA event, or null if the event has no ad.
      */
-    private boolean isImaPreroll(GoogleImaAdEvent event) {
+    @Nullable
+    private static AdPodInfo getImaAdPodInfo(GoogleImaAdEvent event) {
         GoogleImaAd ad = event.getAd();
         Ad imaAd = ad == null ? null : ad.getImaAd();
-        AdPodInfo podInfo = imaAd == null ? null : imaAd.getAdPodInfo();
-        if (podInfo == null) {
-            return getCurrentPosition() == 0;
-        }
-        return podInfo.getTimeOffset() == 0;
+        return imaAd == null ? null : imaAd.getAdPodInfo();
     }
 
     private void handleAdBreakEnded(boolean isPreroll) {
@@ -407,6 +408,8 @@ public class MuxBaseSDKTheoPlayer extends EventBus implements IPlayerListener {
         state = PlayerState.INIT;
         numberOfPlayEventsSent = 0;
         numberOfEventsSent = 0;
+        inAdBreak = false;
+        inAdPlayback = false;
     }
 
     static MuxStats createMuxStats(IPlayerListener listener, String playerName,
@@ -661,6 +664,12 @@ public class MuxBaseSDKTheoPlayer extends EventBus implements IPlayerListener {
                 return;
             }
             if (getCurrentPlayer() != null && muxStats != null) {
+                if (inAdBreak && (event instanceof PlayEvent
+                        || event instanceof PlayingEvent
+                        || event instanceof PauseEvent)) {
+                    // Content play/playing/pause events are not allowed during ad breaks
+                    return;
+                }
                 numberOfEventsSent++;
                 if (event instanceof PlayEvent) {
                     numberOfPlayEventsSent++;
