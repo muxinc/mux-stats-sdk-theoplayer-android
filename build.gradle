@@ -35,7 +35,7 @@ allprojects {
         releaseWebsite = 'https://github.com/muxinc/mux-stats-sdk-theoplayer-android'
 
         theoplayerVersion = "11.2.0"
-        muxCoreVersion = "8.4.1"
+        muxCoreVersion = "8.13.0"
     }
 }
 
