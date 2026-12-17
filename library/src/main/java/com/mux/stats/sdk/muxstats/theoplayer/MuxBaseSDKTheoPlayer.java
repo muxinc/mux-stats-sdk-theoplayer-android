@@ -313,6 +313,8 @@ public class MuxBaseSDKTheoPlayer extends EventBus implements IPlayerListener {
                     if (podInfo != null) {
                         // A time offset of 0 is a preroll; anything else is a mid- or post-roll
                         handleAdBreakEnded(podInfo.getTimeOffset() == 0);
+                    } else {
+                        handleAdBreakEnded(false);
                     }
                 });
         player.getAds().addEventListener(GoogleImaAdEventType.STARTED, event -> {
@@ -389,6 +391,11 @@ public class MuxBaseSDKTheoPlayer extends EventBus implements IPlayerListener {
     }
 
     private void handleAdBreakEnded(boolean isPreroll) {
+        if (!inAdBreak) {
+            // THEO can report the end of a break more than once (eg, AD_BREAK_END and
+            // CONTENT_RESUME_REQUESTED). Only the first one should end it
+            return;
+        }
         inAdBreak = false;
         // Reset all of our state correctly for getting out of ads
         dispatch(new AdBreakEndEvent(null));
