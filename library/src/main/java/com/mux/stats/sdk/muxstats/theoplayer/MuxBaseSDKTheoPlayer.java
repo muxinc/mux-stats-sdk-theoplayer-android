@@ -202,6 +202,9 @@ public class MuxBaseSDKTheoPlayer extends EventBus implements IPlayerListener {
         player.addEventListener(PlayerEventTypes.SOURCECHANGE, (sourceChangeEvent -> {
             sourceMimeType = readMimeType();
             this.sourceChanged = true;
+            // Any ad break from the old source is over. Don't carry its state into the new one
+            inAdBreak = false;
+            inAdPlayback = false;
         }));
 
         player.addEventListener(PlayerEventTypes.TIMEUPDATE,
@@ -287,7 +290,14 @@ public class MuxBaseSDKTheoPlayer extends EventBus implements IPlayerListener {
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 /////////////////////   Ads listeners  /////////////////////////////////////////////////////////////
         player.getAds().addEventListener(GoogleImaAdEventType.AD_ERROR, (event) -> {
+            inAdPlayback = false;
             dispatch(new AdErrorEvent(null));
+            // A resume or break-end event may not follow an ad error, so end the break here.
+            // If one does follow, handleAdBreakEnded ignores it
+            AdPodInfo podInfo = getImaAdPodInfo(event);
+            handleAdBreakEnded(podInfo != null
+                    ? podInfo.getTimeOffset() == 0
+                    : getCurrentPosition() == 0);
         });
 
         // SSAI/DAI Ads use AD_BREAK_STARTED/AD_BREAK_END
@@ -397,6 +407,7 @@ public class MuxBaseSDKTheoPlayer extends EventBus implements IPlayerListener {
             return;
         }
         inAdBreak = false;
+        inAdPlayback = false;
         // Reset all of our state correctly for getting out of ads
         dispatch(new AdBreakEndEvent(null));
         // For everything but preroll ads, we need to simulate a play event to resume
