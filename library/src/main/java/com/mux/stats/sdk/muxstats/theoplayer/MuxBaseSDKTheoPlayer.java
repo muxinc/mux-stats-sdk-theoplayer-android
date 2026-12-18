@@ -43,6 +43,8 @@ import com.mux.stats.sdk.core.events.playback.SeekedEvent;
 import com.mux.stats.sdk.core.events.playback.SeekingEvent;
 import com.mux.stats.sdk.core.events.playback.TimeUpdateEvent;
 import com.mux.stats.sdk.core.events.playback.VideoChangeEvent;
+import com.google.ads.interactivemedia.v3.api.Ad;
+import com.google.ads.interactivemedia.v3.api.AdPodInfo;
 import com.mux.stats.sdk.core.model.CustomerData;
 import com.mux.stats.sdk.core.model.CustomerVideoData;
 import com.mux.stats.sdk.core.model.ViewData;
@@ -55,6 +57,8 @@ import com.mux.stats.sdk.muxstats.MuxErrorException;
 import com.mux.stats.sdk.muxstats.MuxSDKViewPresentation;
 import com.mux.stats.sdk.muxstats.MuxStats;
 import com.theoplayer.android.api.THEOplayerView;
+import com.theoplayer.android.api.ads.ima.GoogleImaAd;
+import com.theoplayer.android.api.ads.ima.GoogleImaAdEvent;
 import com.theoplayer.android.api.ads.ima.GoogleImaAdEventType;
 import com.theoplayer.android.api.error.THEOplayerException;
 import com.theoplayer.android.api.event.EventListener;
@@ -198,6 +202,9 @@ public class MuxBaseSDKTheoPlayer extends EventBus implements IPlayerListener {
         player.addEventListener(PlayerEventTypes.SOURCECHANGE, (sourceChangeEvent -> {
             sourceMimeType = readMimeType();
             this.sourceChanged = true;
+            // Any ad break from the old source is over. Don't carry its state into the new one
+            inAdBreak = false;
+            inAdPlayback = false;
         }));
 
         player.addEventListener(PlayerEventTypes.TIMEUPDATE,
@@ -283,7 +290,14 @@ public class MuxBaseSDKTheoPlayer extends EventBus implements IPlayerListener {
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 /////////////////////   Ads listeners  /////////////////////////////////////////////////////////////
         player.getAds().addEventListener(GoogleImaAdEventType.AD_ERROR, (event) -> {
+            inAdPlayback = false;
             dispatch(new AdErrorEvent(null));
+            // A resume or break-end event may not follow an ad error, so end the break here.
+            // If one does follow, handleAdBreakEnded ignores it
+            AdPodInfo podInfo = getImaAdPodInfo(event);
+            handleAdBreakEnded(podInfo != null
+                    ? podInfo.getTimeOffset() == 0
+                    : getCurrentPosition() == 0);
         });
 
         // SSAI/DAI Ads use AD_BREAK_STARTED/AD_BREAK_END
@@ -292,7 +306,7 @@ public class MuxBaseSDKTheoPlayer extends EventBus implements IPlayerListener {
             handleAdBreakStarted("", "");
         });
         player.getAds().addEventListener(AdsEventTypes.AD_BREAK_END, event -> {
-            handleAdBreakEnded();
+            handleAdBreakEnded(getCurrentPosition() == 0);
         });
         // CSAI Ads use CONTENT_PAUSE_REQUESTED and CONTENT_RESUME_REQUESTED
         player.getAds().addEventListener(
@@ -304,7 +318,14 @@ public class MuxBaseSDKTheoPlayer extends EventBus implements IPlayerListener {
         );
         player.getAds().addEventListener(GoogleImaAdEventType.CONTENT_RESUME_REQUESTED,
                 event -> {
-                    handleAdBreakEnded();
+                    AdPodInfo podInfo = getImaAdPodInfo(event);
+                    // No ad info on the event means no ad was playing, so there's no break to end
+                    if (podInfo != null) {
+                        // A time offset of 0 is a preroll; anything else is a mid- or post-roll
+                        handleAdBreakEnded(podInfo.getTimeOffset() == 0);
+                    } else {
+                        handleAdBreakEnded(false);
+                    }
                 });
         player.getAds().addEventListener(GoogleImaAdEventType.STARTED, event -> {
             // Play listener is called before AD_BREAK_END event, this is a problem
@@ -339,7 +360,7 @@ public class MuxBaseSDKTheoPlayer extends EventBus implements IPlayerListener {
 
     private void handleAdBreakStarted(String adId, String adCreativeId) {
         Player currentPlayer = getCurrentPlayer();
-        if (currentPlayer == null) {
+        if (currentPlayer == null || inAdBreak) {
             return;
         }
 
@@ -356,6 +377,7 @@ public class MuxBaseSDKTheoPlayer extends EventBus implements IPlayerListener {
             dispatch(new PauseEvent(null));
         }
         // Record that we're in an ad break so we can supress standard play/playing/pause events
+        inAdBreak = true;
         AdBreakStartEvent adBreakEvent = new AdBreakStartEvent(null);
         // For everything but preroll ads, we need to simulate a pause event
         ViewData viewData = new ViewData();
@@ -368,12 +390,28 @@ public class MuxBaseSDKTheoPlayer extends EventBus implements IPlayerListener {
         dispatch(new AdPlayEvent(null));
     }
 
-    private void handleAdBreakEnded() {
+    /**
+     * Gets the IMA AdPodInfo for the ad attached to an IMA event, or null if the event has no ad.
+     */
+    @Nullable
+    private static AdPodInfo getImaAdPodInfo(GoogleImaAdEvent event) {
+        GoogleImaAd ad = event.getAd();
+        Ad imaAd = ad == null ? null : ad.getImaAd();
+        return imaAd == null ? null : imaAd.getAdPodInfo();
+    }
+
+    private void handleAdBreakEnded(boolean isPreroll) {
+        if (!inAdBreak) {
+            // THEO can report the end of a break more than once (eg, AD_BREAK_END and
+            // CONTENT_RESUME_REQUESTED). Only the first one should end it
+            return;
+        }
         inAdBreak = false;
+        inAdPlayback = false;
         // Reset all of our state correctly for getting out of ads
         dispatch(new AdBreakEndEvent(null));
         // For everything but preroll ads, we need to simulate a play event to resume
-        if (getCurrentPosition() == 0) {
+        if (!isPreroll) {
             dispatch(new PlayEvent(null));
         }
     }
@@ -388,6 +426,8 @@ public class MuxBaseSDKTheoPlayer extends EventBus implements IPlayerListener {
         state = PlayerState.INIT;
         numberOfPlayEventsSent = 0;
         numberOfEventsSent = 0;
+        inAdBreak = false;
+        inAdPlayback = false;
     }
 
     static MuxStats createMuxStats(IPlayerListener listener, String playerName,
@@ -642,6 +682,12 @@ public class MuxBaseSDKTheoPlayer extends EventBus implements IPlayerListener {
                 return;
             }
             if (getCurrentPlayer() != null && muxStats != null) {
+                if (inAdBreak && (event instanceof PlayEvent
+                        || event instanceof PlayingEvent
+                        || event instanceof PauseEvent)) {
+                    // Content play/playing/pause events are not allowed during ad breaks
+                    return;
+                }
                 numberOfEventsSent++;
                 if (event instanceof PlayEvent) {
                     numberOfPlayEventsSent++;
